@@ -4,7 +4,7 @@
 use atspi::connection::set_session_accessibility;
 use atspi::proxy::accessible::{AccessibleProxy, ObjectRefExt};
 
-use atspi::{DocumentEvents, Event, ObjectRef, State};
+use atspi::{DocumentEvents, Event, ObjectRef, State, WindowEvents};
 
 use atspi_proxies::proxy_ext::ProxyExt;
 use eframe::egui;
@@ -46,6 +46,30 @@ async fn dfs_collect_children(
     Ok(collected)
 }
 
+async fn collect_children(
+    conn_clone: Arc<Connection>,
+    tx_gui_clone: mpsc::UnboundedSender<Vec<ObjectRef>>,
+    item: ObjectRef,
+) {
+    let conn_inner = conn_clone.clone();
+    let tx_inner = tx_gui_clone.clone();
+
+    tokio::spawn(async move {
+        let a11y_proxy = item.into_accessible_proxy(&conn_inner).await;
+        match a11y_proxy {
+            Ok(proxy) => match dfs_collect_children(proxy, &conn_inner).await {
+                Ok(object_refs) => {
+                    if let Err(err) = tx_inner.send(object_refs) {
+                        eprintln!("Error sending object refs: {err}")
+                    }
+                }
+                Err(err) => eprintln!("Error collecting children: {err}"),
+            },
+            Err(err) => eprintln!("Error creating proxy: {err}"),
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let atspi = Arc::new(atspi::AccessibilityConnection::new().await?);
@@ -67,7 +91,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     eframe::run_native(
         "Atspi Visualizer",
         options,
-        Box::new({ 
+        Box::new({
             let atspi = atspi.clone();
             let conn = conn.clone();
             move |cc| {
@@ -82,34 +106,96 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 let tx_gui_clone = tx_gui.clone();
 
                 tokio::spawn(async move {
-                    atspi_clone.register_event::<DocumentEvents>().await.unwrap();
+                    atspi_clone
+                        .register_event::<DocumentEvents>()
+                        .await
+                        .unwrap();
+                    atspi_clone.register_event::<WindowEvents>().await.unwrap();
+
                     let mut events = atspi_clone.event_stream();
 
                     while let Some(event) = events.next().await {
                         match event {
-                            Ok(Event::Document(DocumentEvents::LoadComplete(ev))) => {
-                                let conn_inner = conn_clone.clone();
-                                let tx_inner = tx_gui_clone.clone();
-
-                                tokio::spawn(async move {
-                                   let a11y_proxy = ev.item.into_accessible_proxy(&conn_inner).await;
-                                   match a11y_proxy {
-                                      Ok(proxy) => {
-                                         match dfs_collect_children(proxy, &conn_inner).await {
-                                             Ok(object_refs) => {
-                                                 if let Err(err) = tx_inner.send(object_refs) {
-                                                     eprintln!("Error sending object refs: {err}")
-                                                 }
-                                             }
-                                             Err(err) => eprintln!("Error collecting children: {err}"),
-                                         }
-                                      }
-                                      Err(err) => eprintln!("Error creating proxy: {err}"),
-                                   }
-                                });
-                            }
-                            Ok(_) => println!("Other event"),
-                            Err(err) => println!("Error: {err}"),
+                            Ok(Event::Document(ev)) => match ev {
+                                DocumentEvents::LoadComplete(ev) => {
+                                    collect_children(
+                                        conn_clone.clone(),
+                                        tx_gui_clone.clone(),
+                                        ev.item,
+                                    )
+                                    .await
+                                }
+                                DocumentEvents::AttributesChanged(ev) => {
+                                    collect_children(
+                                        conn_clone.clone(),
+                                        tx_gui_clone.clone(),
+                                        ev.item,
+                                    )
+                                    .await
+                                }
+                                DocumentEvents::PageChanged(ev) => {
+                                    collect_children(
+                                        conn_clone.clone(),
+                                        tx_gui_clone.clone(),
+                                        ev.item,
+                                    )
+                                    .await
+                                }
+                                DocumentEvents::Reload(ev) => {
+                                    collect_children(
+                                        conn_clone.clone(),
+                                        tx_gui_clone.clone(),
+                                        ev.item,
+                                    )
+                                    .await
+                                }
+                                DocumentEvents::LoadStopped(_) => (),
+                                DocumentEvents::ContentChanged(ev) => {
+                                    collect_children(
+                                        conn_clone.clone(),
+                                        tx_gui_clone.clone(),
+                                        ev.item,
+                                    )
+                                    .await
+                                }
+                            },
+                            Ok(Event::Window(ev)) => match ev {
+                                WindowEvents::Activate(ev) => {
+                                    collect_children(
+                                        conn_clone.clone(),
+                                        tx_gui_clone.clone(),
+                                        ev.item,
+                                    )
+                                    .await
+                                }
+                                WindowEvents::Move(ev) => {
+                                    collect_children(
+                                        conn_clone.clone(),
+                                        tx_gui_clone.clone(),
+                                        ev.item,
+                                    )
+                                    .await
+                                }
+                                WindowEvents::Raise(ev) => {
+                                    collect_children(
+                                        conn_clone.clone(),
+                                        tx_gui_clone.clone(),
+                                        ev.item,
+                                    )
+                                    .await
+                                }
+                                WindowEvents::Restore(ev) => {
+                                    collect_children(
+                                        conn_clone.clone(),
+                                        tx_gui_clone.clone(),
+                                        ev.item,
+                                    )
+                                    .await
+                                }
+                                _ => (),
+                            },
+                            Ok(_) => (),
+                            Err(e) => eprintln!("Got error {e}"),
                         }
                     }
                 });
@@ -144,7 +230,9 @@ impl eframe::App for ScreenPainterGUI {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
 
         if let Ok(points) = self.points.try_recv() {
             if !points.is_empty() {
